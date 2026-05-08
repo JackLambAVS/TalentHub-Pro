@@ -1,10 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import './Analytics.css';
 
-const API_URL =
-  process.env.NODE_ENV === 'production'
-    ? ''
-    : 'http://localhost:5001';
+const API_URL = 'https://9phvhe1kj3.execute-api.us-east-1.amazonaws.com/prod';
 
 function Analytics() {
   const [analytics, setAnalytics] = useState(null);

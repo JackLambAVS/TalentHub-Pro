@@ -1,10 +1,11 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import './Search.css';
+import ShareMenu from './ShareMenu';
+import {
+  MAX_EXPORT, fetchFullDetails, buildBulkText, buildBulkMailto
+} from './exportUtils';
 
-const API_URL =
-  process.env.NODE_ENV === 'production'
-    ? ''
-    : 'http://localhost:5001';
+const API_URL = 'https://9phvhe1kj3.execute-api.us-east-1.amazonaws.com/prod';
 
 function Search() {
   const [searchQuery, setSearchQuery] = useState('');
@@ -13,17 +14,24 @@ function Search() {
   const [searched, setSearched] = useState(false);
   const [selectedCandidate, setSelectedCandidate] = useState(null);
   const [showModal, setShowModal] = useState(false);
-  
+  const [showFilters, setShowFilters] = useState(false);
+
+  // Export mode
+  const [exportMode, setExportMode]   = useState(false);
+  const [selectedIds, setSelectedIds] = useState(new Set());
+  const [copyDone, setCopyDone]       = useState(false);
+  const [exporting, setExporting]     = useState(false);
+
   // Autocomplete
   const [suggestions, setSuggestions] = useState([]);
   const [showSuggestions, setShowSuggestions] = useState(false);
-  const [activeSuggestion, setActiveSuggestion] = useState(0);
+  const [activeSuggestion, setActiveSuggestion] = useState(-1);
   const searchRef = useRef(null);
-  
-  // Filters
+
+  // Filters — experience [0,0] means no limit on max
   const [filters, setFilters] = useState({
     location: '',
-    experience: [0, 15],
+    experience: [0, 0],
     skills: [],
     experienceLevel: [],
     education: [],
@@ -57,7 +65,11 @@ function Search() {
       const response = await fetch(`${API_URL}/api/filters/options`);
       const data = await response.json();
       if (data.ok) {
-        setFilterOptions(data);
+        setFilterOptions({
+          skills: data.skills || [],
+          locations: data.locations || [],
+          companies: data.companies || []
+        });
       }
     } catch (err) {
       console.error('Error fetching filter options:', err);
@@ -69,12 +81,12 @@ function Search() {
       setSuggestions([]);
       return;
     }
-
     try {
       const response = await fetch(`${API_URL}/api/autocomplete?q=${encodeURIComponent(query)}&field=all`);
       const data = await response.json();
       setSuggestions(data);
       setShowSuggestions(true);
+      setActiveSuggestion(-1);
     } catch (err) {
       console.error('Autocomplete error:', err);
       setSuggestions([]);
@@ -96,12 +108,12 @@ function Search() {
   const handleKeyDown = (e) => {
     if (e.key === 'ArrowDown') {
       e.preventDefault();
-      setActiveSuggestion(prev => 
+      setActiveSuggestion(prev =>
         prev < suggestions.length - 1 ? prev + 1 : prev
       );
     } else if (e.key === 'ArrowUp') {
       e.preventDefault();
-      setActiveSuggestion(prev => prev > 0 ? prev - 1 : 0);
+      setActiveSuggestion(prev => prev > 0 ? prev - 1 : -1);
     } else if (e.key === 'Enter') {
       e.preventDefault();
       if (showSuggestions && suggestions[activeSuggestion]) {
@@ -118,10 +130,14 @@ function Search() {
     if (!query.trim() && filters.skills.length === 0 && !filters.location) {
       return;
     }
-    
+
     setLoading(true);
     setSearched(true);
-    
+
+    // When max experience is 0 (blank / "any"), send 100 so Lambda doesn't filter
+    const expMin = filters.experience[0] || 0;
+    const expMax = filters.experience[1] === 0 ? 100 : filters.experience[1];
+
     try {
       const response = await fetch(`${API_URL}/api/search`, {
         method: 'POST',
@@ -129,10 +145,13 @@ function Search() {
         body: JSON.stringify({
           query: query,
           location: filters.location,
-          filters: filters
+          filters: {
+            ...filters,
+            experience: [expMin, expMax]
+          }
         })
       });
-      
+
       const data = await response.json();
       if (Array.isArray(data)) {
         setCandidates(data);
@@ -167,7 +186,7 @@ function Search() {
     setSearched(false);
     setFilters({
       location: '',
-      experience: [0, 15],
+      experience: [0, 0],
       skills: [],
       experienceLevel: [],
       education: [],
@@ -196,9 +215,8 @@ function Search() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ status })
       });
-      
       if (response.ok) {
-        setCandidates(prev => prev.map(c => 
+        setCandidates(prev => prev.map(c =>
           c.id === candidateId ? { ...c, status } : c
         ));
         if (selectedCandidate && selectedCandidate.id === candidateId) {
@@ -210,15 +228,76 @@ function Search() {
     }
   };
 
+  // Export helpers
+  const toggleSelect = useCallback((id) => {
+    setSelectedIds(prev => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else if (next.size < MAX_EXPORT) next.add(id);
+      return next;
+    });
+  }, []);
+
+  const selectedCandidates = candidates.filter(c => selectedIds.has(c.id));
+
+  const enrichSelected = async () => {
+    setExporting(true);
+    const full = await Promise.all(selectedCandidates.map(fetchFullDetails));
+    setExporting(false);
+    return full;
+  };
+
+  const handleExportCopy = async () => {
+    if (!selectedCandidates.length) return;
+    const full = await enrichSelected();
+    const text = buildBulkText(full);
+    try { await navigator.clipboard.writeText(text); }
+    catch {
+      const ta = document.createElement('textarea');
+      ta.value = text; document.body.appendChild(ta); ta.select();
+      document.execCommand('copy'); document.body.removeChild(ta);
+    }
+    setCopyDone(true);
+    setTimeout(() => setCopyDone(false), 2500);
+  };
+
+  const handleExportEmail = async () => {
+    if (!selectedCandidates.length) return;
+    const full = await enrichSelected();
+    window.location.href = buildBulkMailto(full);
+  };
+
+  const exitExport = () => { setExportMode(false); setSelectedIds(new Set()); setCopyDone(false); };
+
+  const activeFilterCount = filters.skills.length +
+    (filters.experience[0] > 0 || filters.experience[1] > 0 ? 1 : 0);
+
+  const AVATAR_COLORS = [
+    '#2563eb','#059669','#ea580c','#dc2626',
+    '#0891b2','#db2777','#d97706','#0d9488','#65a30d','#1d4ed8'
+  ];
+  const getAvatarColor = (name) => {
+    let hash = 0;
+    for (let i = 0; i < (name || '').length; i++) {
+      hash = ((name.charCodeAt(i) + ((hash << 5) - hash)) | 0);
+    }
+    return AVATAR_COLORS[Math.abs(hash) % AVATAR_COLORS.length];
+  };
+  const getMatchColor = (score) => {
+    if (score >= 90) return '#10b981';
+    if (score >= 70) return '#3b82f6';
+    return '#f59e0b';
+  };
+
   return (
     <div className="search-page">
-      <div className="search-header">
-        <h1>Find Perfect Candidates</h1>
-        <p>Search through resumes with advanced AI-powered matching</p>
-      </div>
 
-      <div className="search-container">
-        <div className="search-main">
+      {/* Dark hero section */}
+      <div className="search-hero">
+        <div className="search-hero-inner">
+          <h1>Find Perfect Candidates</h1>
+          <p>Search through resumes with advanced AI-powered matching</p>
+
           <div className="search-input-group" ref={searchRef}>
             <input
               type="text"
@@ -244,8 +323,8 @@ function Search() {
                 ))}
               </div>
             )}
-            <button 
-              onClick={() => handleSearch()} 
+            <button
+              onClick={() => handleSearch()}
               disabled={loading || (!searchQuery.trim() && filters.skills.length === 0)}
               className="search-btn"
             >
@@ -258,82 +337,113 @@ function Search() {
             )}
           </div>
         </div>
+      </div>
 
-        <div className="filters-section">
-          <h3>Filters</h3>
-          
-          <div className="filter-grid">
-            <div className="filter-group">
-              <label>Location</label>
-              <input
-                type="text"
-                placeholder="City, State, or Remote"
-                value={filters.location}
-                onChange={(e) => setFilters(prev => ({...prev, location: e.target.value}))}
-                className="filter-input"
-                list="location-options"
-              />
-              <datalist id="location-options">
-                {filterOptions.locations.map((loc, idx) => (
-                  <option key={idx} value={loc} />
-                ))}
-              </datalist>
+      <div className="search-container">
+
+        {/* Filters toggle bar */}
+        <div className="filters-bar">
+          <button
+            className={`filters-toggle ${showFilters ? 'open' : ''}`}
+            onClick={() => setShowFilters(f => !f)}
+          >
+            <i className="fas fa-sliders-h"></i>
+            Filters
+            {activeFilterCount > 0 && (
+              <span className="filter-badge">{activeFilterCount}</span>
+            )}
+            <i className={`fas fa-chevron-${showFilters ? 'up' : 'down'} toggle-chevron`}></i>
+          </button>
+          {filters.skills.length > 0 && (
+            <div className="active-filter-chips">
+              {filters.skills.map(skill => (
+                <span key={skill} className="active-chip">
+                  {skill}
+                  <button onClick={() => removeSkill(skill)} className="remove-skill">×</button>
+                </span>
+              ))}
             </div>
+          )}
+        </div>
 
-            <div className="filter-group">
-              <label>Required Skills</label>
-              <div className="skills-input">
-                <input
-                  type="text"
-                  placeholder="Add skill (e.g., Python, React)"
-                  value={skillInput}
-                  onChange={(e) => setSkillInput(e.target.value)}
-                  onKeyPress={(e) => e.key === 'Enter' && addSkill()}
-                  className="filter-input"
-                  list="skill-options"
-                />
-                <datalist id="skill-options">
-                  {filterOptions.skills.map((skill, idx) => (
-                    <option key={idx} value={skill.value}>
-                      ({skill.count} candidates)
-                    </option>
+        {/* Collapsible filters panel */}
+        {showFilters && (
+          <div className="filters-section">
+            <div className="filter-grid">
+              <div className="filter-group">
+                <label>Required Skills</label>
+                <div className="skills-input">
+                  <input
+                    type="text"
+                    placeholder="Type a skill and press Add"
+                    value={skillInput}
+                    onChange={(e) => setSkillInput(e.target.value)}
+                    onKeyPress={(e) => e.key === 'Enter' && addSkill()}
+                    className="filter-input"
+                  />
+                  <button onClick={addSkill} className="add-skill-btn">Add</button>
+                </div>
+                <div className="skills-tags">
+                  {filters.skills.map(skill => (
+                    <span key={skill} className="skill-tag">
+                      {skill}
+                      <button onClick={() => removeSkill(skill)} className="remove-skill">×</button>
+                    </span>
                   ))}
-                </datalist>
-                <button onClick={addSkill} className="add-skill-btn">Add</button>
+                </div>
               </div>
-              <div className="skills-tags">
-                {filters.skills.map(skill => (
-                  <span key={skill} className="skill-tag">
-                    {skill}
-                    <button onClick={() => removeSkill(skill)} className="remove-skill">×</button>
-                  </span>
-                ))}
-              </div>
-            </div>
 
-            <div className="filter-group">
-              <label>Years of Experience: {filters.experience[0]} - {filters.experience[1]}+ years</label>
-              <input
-                type="range"
-                min="0"
-                max="15"
-                value={filters.experience[1]}
-                onChange={(e) => setFilters(prev => ({
-                  ...prev, 
-                  experience: [0, parseInt(e.target.value)]
-                }))}
-                className="range-input"
-              />
+              <div className="filter-group">
+                <label>Years of Experience</label>
+                <select
+                  value={`${filters.experience[0]}-${filters.experience[1]}`}
+                  onChange={(e) => {
+                    const [min, max] = e.target.value.split('-').map(Number);
+                    setFilters(prev => ({ ...prev, experience: [min, max] }));
+                  }}
+                  className="filter-input"
+                >
+                  <option value="0-0">Any experience</option>
+                  <option value="0-2">0 – 2 years</option>
+                  <option value="2-5">2 – 5 years</option>
+                  <option value="5-10">5 – 10 years</option>
+                  <option value="10-15">10 – 15 years</option>
+                  <option value="15-0">15+ years</option>
+                </select>
+              </div>
             </div>
           </div>
-        </div>
+        )}
 
         {searched && (
           <div className="search-results">
             <div className="results-header">
               <h3>Search Results ({candidates.length} candidates found)</h3>
+              {candidates.length > 0 && !loading && (
+                exportMode ? (
+                  <div className="results-export-bar">
+                    <span className="export-banner__count">{selectedIds.size} / {MAX_EXPORT} selected</span>
+                    <button className="export-action-btn export-action-btn--copy"
+                      onClick={handleExportCopy} disabled={!selectedIds.size || exporting}>
+                      <i className={`fas fa-${exporting ? 'spinner fa-spin' : copyDone ? 'check' : 'clipboard'}`}></i>
+                      {exporting ? 'Fetching...' : copyDone ? 'Copied!' : 'Copy'}
+                    </button>
+                    <button className="export-action-btn export-action-btn--email"
+                      onClick={handleExportEmail} disabled={!selectedIds.size || exporting}>
+                      <i className="fas fa-envelope"></i> Email
+                    </button>
+                    <button className="export-action-btn export-action-btn--clear" onClick={exitExport}>
+                      Cancel
+                    </button>
+                  </div>
+                ) : (
+                  <button className="btn btn-secondary btn-sm" onClick={() => setExportMode(true)}>
+                    <i className="fas fa-file-export"></i> Export
+                  </button>
+                )
+              )}
             </div>
-            
+
             {loading && (
               <div className="loading">
                 <i className="fas fa-spinner fa-spin"></i>
@@ -351,44 +461,56 @@ function Search() {
 
             {!loading && candidates.length > 0 && (
               <div className="candidates-grid">
-                {candidates.map((candidate, index) => (
-                  <div key={candidate.id || index} className="candidate-card">
-                    <div className="candidate-header">
-                      <h4>{candidate.name}</h4>
-                      <span className="match-score">
-                        {candidate.matchScore ? `${candidate.matchScore}% match` : ''}
-                      </span>
-                    </div>
-                    
-                    <div className="candidate-info">
-                      <p className="title">{candidate.title}</p>
-                      {candidate.location && (
-                        <p className="location">
-                          <i className="fas fa-map-marker-alt"></i>
-                          {candidate.location}
-                        </p>
-                      )}
-                      {candidate.experience && (
-                        <p className="experience">
-                          <i className="fas fa-briefcase"></i>
-                          {candidate.experience} years experience
-                        </p>
-                      )}
-                      {candidate.email && (
-                        <p className="email">
-                          <i className="fas fa-envelope"></i>
-                          {candidate.email}
-                        </p>
-                      )}
+                {candidates.map((candidate, index) => {
+                  const initials = candidate.name
+                    ? candidate.name.split(' ').filter(Boolean).map(w => w[0]).slice(0, 2).join('').toUpperCase()
+                    : '?';
+                  const visibleSkills = (candidate.skills || []).slice(0, 5);
+                  const extraSkills = (candidate.skills || []).length - visibleSkills.length;
+                  const avatarColor = getAvatarColor(candidate.name);
+                  const isSelected  = selectedIds.has(candidate.id);
+                  const isMaxed     = selectedIds.size >= MAX_EXPORT && !isSelected;
+                  return (
+                  <div
+                    key={candidate.id || index}
+                    className={`candidate-card${exportMode ? ' card--export' : ''}${isSelected ? ' card--selected' : ''}${isMaxed ? ' card--dimmed' : ''}`}
+                    onClick={exportMode ? () => !isMaxed && toggleSelect(candidate.id) : undefined}
+                    style={exportMode ? { cursor: isMaxed ? 'not-allowed' : 'pointer' } : {}}
+                  >
+                    {exportMode && (
+                      <div className="card-select-indicator">
+                        <input type="checkbox" className="export-checkbox"
+                          checked={isSelected} readOnly disabled={isMaxed} />
+                      </div>
+                    )}
+                    <div className="card-top">
+                      <div className="card-avatar" style={{ background: avatarColor }}>{initials}</div>
+                      <div className="card-meta">
+                        <div className="card-name-row">
+                          <h4>{candidate.name}</h4>
+                          {candidate.matchScore > 0 && (
+                            <span className="match-score" style={{ background: getMatchColor(candidate.matchScore) }}>
+                              {candidate.matchScore}% match
+                            </span>
+                          )}
+                        </div>
+                        <p className="card-title">{candidate.title}</p>
+                        {candidate.experience != null && (
+                          <p className="card-exp">
+                            <i className="fas fa-briefcase"></i>
+                            {candidate.experience} {candidate.experience === 1 ? 'year' : 'years'}
+                          </p>
+                        )}
+                      </div>
                     </div>
 
-                    {candidate.skills && candidate.skills.length > 0 && (
+                    {visibleSkills.length > 0 && (
                       <div className="candidate-skills">
-                        {candidate.skills.slice(0, 5).map((skill, idx) => (
+                        {visibleSkills.map((skill, idx) => (
                           <span key={idx} className="skill-badge">{skill}</span>
                         ))}
-                        {candidate.skills.length > 5 && (
-                          <span className="skill-badge">+{candidate.skills.length - 5}</span>
+                        {extraSkills > 0 && (
+                          <span className="skill-badge overflow">+{extraSkills}</span>
                         )}
                       </div>
                     )}
@@ -400,7 +522,7 @@ function Search() {
                     )}
 
                     <div className="candidate-actions">
-                      <button 
+                      <button
                         className="action-btn primary"
                         onClick={() => openCandidateModal(candidate.id)}
                       >
@@ -431,9 +553,11 @@ function Search() {
                       >
                         <i className="fas fa-download"></i>
                       </a>
+                      <ShareMenu candidate={candidate} size="card" />
                     </div>
                   </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </div>
@@ -451,7 +575,7 @@ function Search() {
               <div className="tip">
                 <i className="fas fa-filter"></i>
                 <h4>Use Filters</h4>
-                <p>Combine search terms with location, experience level, and skill filters</p>
+                <p>Combine search terms with skill filters and experience range</p>
               </div>
               <div className="tip">
                 <i className="fas fa-search-plus"></i>
@@ -463,6 +587,26 @@ function Search() {
         )}
       </div>
 
+      {/* Floating export tray */}
+      {exportMode && selectedIds.size > 0 && (
+        <div className="export-tray">
+          <span className="export-tray__count">
+            <strong>{selectedIds.size}</strong> selected
+          </span>
+          <button className="export-action-btn export-action-btn--copy"
+            onClick={handleExportCopy} disabled={exporting}>
+            <i className={`fas fa-${exporting ? 'spinner fa-spin' : copyDone ? 'check' : 'clipboard'}`}></i>
+            {exporting ? 'Fetching...' : copyDone ? 'Copied!' : 'Copy Profiles'}
+          </button>
+          <button className="export-action-btn export-action-btn--email"
+            onClick={handleExportEmail} disabled={exporting}>
+            <i className="fas fa-envelope"></i> Email
+          </button>
+          <button className="export-action-btn export-action-btn--clear"
+            onClick={() => setSelectedIds(new Set())}>Clear</button>
+        </div>
+      )}
+
       {showModal && selectedCandidate && (
         <div className="modal-overlay" onClick={() => setShowModal(false)}>
           <div className="modal" onClick={(e) => e.stopPropagation()}>
@@ -471,14 +615,14 @@ function Search() {
                 <h2>{selectedCandidate.name}</h2>
                 <p className="modal-subtitle">{selectedCandidate.title}</p>
               </div>
-              <button 
+              <button
                 className="modal-close"
                 onClick={() => setShowModal(false)}
               >
                 <i className="fas fa-times"></i>
               </button>
             </div>
-            
+
             <div className="modal-body">
               <div className="modal-section">
                 <h3><i className="fas fa-user"></i> Contact Information</h3>
@@ -563,6 +707,7 @@ function Search() {
                   <option value="hired">Hired</option>
                   <option value="rejected">Rejected</option>
                 </select>
+                <ShareMenu candidate={selectedCandidate} size="modal" />
                 <a
                   href={`${API_URL}/api/candidate/${selectedCandidate.id}/download`}
                   download

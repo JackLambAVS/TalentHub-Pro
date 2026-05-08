@@ -10,7 +10,8 @@
   },
   "scripts": {
     "start": "react-scripts start",
-    "build": "react-scripts build"
+    "build": "react-scripts build",
+    "package": "react-scripts build && cd build && zip -r ../deploy.zip . && cd .. && echo '✅ deploy.zip is ready — upload it to CloudShell and run: bash deploy.sh'"
   },
   "eslintConfig": {
     "extends": ["react-app"]
@@ -19,5 +20,5 @@
     "production": [">0.2%", "not dead", "not op_mini all"],
     "development": ["last 1 chrome version", "last 1 firefox version", "last 1 safari version"]
   },
-  "proxy": "http://localhost:5001"
+  "proxy": "https://9phvhe1kj3.execute-api.us-east-1.amazonaws.com/prod"
 }
